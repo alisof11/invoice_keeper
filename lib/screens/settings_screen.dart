@@ -1,4 +1,8 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 
 import '../services/app_settings_service.dart';
 import '../theme/app_theme.dart';
@@ -15,6 +19,10 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
+  static const String _githubOwner = 'alisof11';
+  static const String _githubRepo = 'invoice_keeper';
+  static const String _currentAppVersion = '1.0.0';
+
   final AppSettingsService _settings = AppSettingsService.instance;
 
   late final TextEditingController _symbolController;
@@ -30,6 +38,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _showCreditAlert = true;
   bool _isDarkMode = false;
   String _languageCode = 'ar';
+  bool _isCheckingUpdates = false;
 
   String _lastSavedSymbol = '\$';
   String _lastSavedRate = '13000';
@@ -169,6 +178,158 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (!mounted) return;
     setState(() {});
     _showToast('تمت إعادة الإعدادات إلى الافتراضي');
+  }
+
+  List<int> _parseVersion(String raw) {
+    final cleaned = raw.replaceFirst(RegExp(r'^[vV]'), '').split('+').first;
+    return cleaned
+        .split('.')
+        .map((p) => int.tryParse(p.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0)
+        .toList();
+  }
+
+  bool _isNewerVersion(String currentVersion, String latestTag) {
+    final currentParts = _parseVersion(currentVersion);
+    final latestParts = _parseVersion(latestTag);
+    final maxLen = currentParts.length > latestParts.length
+        ? currentParts.length
+        : latestParts.length;
+
+    for (int i = 0; i < maxLen; i++) {
+      final c = i < currentParts.length ? currentParts[i] : 0;
+      final l = i < latestParts.length ? latestParts[i] : 0;
+      if (l > c) return true;
+      if (l < c) return false;
+    }
+    return false;
+  }
+
+  Future<void> _copyUpdateUrl(String url) async {
+    await Clipboard.setData(ClipboardData(text: url));
+    if (!mounted) return;
+    _showToast('تم نسخ رابط التحديث، الصقه في المتصفح للتحميل');
+  }
+
+  Future<void> _checkForUpdates() async {
+    if (_isCheckingUpdates) return;
+    setState(() => _isCheckingUpdates = true);
+
+    try {
+      final uri = Uri.parse(
+        'https://api.github.com/repos/$_githubOwner/$_githubRepo/releases/latest',
+      );
+      final response = await http.get(
+        uri,
+        headers: {'Accept': 'application/vnd.github+json'},
+      );
+
+      if (!mounted) return;
+
+      if (response.statusCode == 404) {
+        _showToast('لا توجد إصدارات منشورة على GitHub بعد');
+        return;
+      }
+
+      if (response.statusCode != 200) {
+        _showToast(
+          'تعذر التحقق من التحديثات (${response.statusCode})',
+          isError: true,
+        );
+        return;
+      }
+
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      final tagName = (data['tag_name'] ?? '').toString().trim();
+      final htmlUrl = (data['html_url'] ??
+              'https://github.com/$_githubOwner/$_githubRepo/releases')
+          .toString()
+          .trim();
+      final notes = (data['body'] ?? '').toString().trim();
+
+      String? apkUrl;
+      final assets = data['assets'];
+      if (assets is List) {
+        for (final asset in assets) {
+          if (asset is Map<String, dynamic>) {
+            final name = (asset['name'] ?? '').toString().toLowerCase();
+            final url = (asset['browser_download_url'] ?? '').toString();
+            if (name.endsWith('.apk') && url.isNotEmpty) {
+              apkUrl = url;
+              break;
+            }
+          }
+        }
+      }
+
+      if (tagName.isEmpty) {
+        _showToast('تعذر قراءة رقم أحدث إصدار', isError: true);
+        return;
+      }
+
+      final hasUpdate = _isNewerVersion(_currentAppVersion, tagName);
+      final downloadUrl = apkUrl ?? htmlUrl;
+
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(hasUpdate ? 'يتوفر تحديث جديد ($tagName)' : 'التطبيق محدّث'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('الإصدار الحالي: $_currentAppVersion'),
+                const SizedBox(height: 4),
+                Text('أحدث إصدار: $tagName'),
+                if (hasUpdate) ...[
+                  const SizedBox(height: 10),
+                  const Text(
+                    'رابط التحميل:',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 4),
+                  SelectableText(
+                    downloadUrl,
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                ],
+                if (notes.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    'ملاحظات الإصدار:',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(notes),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('إغلاق'),
+            ),
+            if (hasUpdate)
+              FilledButton.icon(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  _copyUpdateUrl(downloadUrl);
+                },
+                icon: const Icon(Icons.copy_rounded, size: 18),
+                label: const Text('نسخ الرابط'),
+              ),
+          ],
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      _showToast('تحقق من الاتصال بالإنترنت ثم أعد المحاولة', isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _isCheckingUpdates = false);
+      }
+    }
   }
 
   void _showToast(String msg, {bool isError = false}) {
@@ -583,6 +744,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     },
                   ),
                   const Divider(height: 20),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.system_update_rounded, color: AppTheme.primary),
+                    title: const Text('التحقق من التحديثات'),
+                    subtitle: const Text('الإصدار الحالي: 1.0.0 • GitHub Releases'),
+                    trailing: FilledButton.tonal(
+                      onPressed: _isCheckingUpdates ? null : _checkForUpdates,
+                      child: _isCheckingUpdates
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Text('فحص'),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
                   SizedBox(
                     width: double.infinity,
                     child: OutlinedButton.icon(
